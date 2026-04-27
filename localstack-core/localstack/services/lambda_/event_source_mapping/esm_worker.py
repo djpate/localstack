@@ -6,6 +6,7 @@ from localstack.aws.api.lambda_ import (
     EventSourceMappingConfiguration,
 )
 from localstack.config import (
+    LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY,
     LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_EMPTY_POLL_SEC,
     LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_ERROR_SEC,
     LAMBDA_EVENT_SOURCE_MAPPING_POLL_INTERVAL_SEC,
@@ -15,6 +16,7 @@ from localstack.services.lambda_.event_source_mapping.pollers.poller import (
     EmptyPollResultsException,
     Poller,
 )
+from localstack.services.lambda_.event_source_mapping.pollers.sqs_poller import SqsPoller
 from localstack.services.lambda_.invocation.models import LambdaStore, lambda_stores
 from localstack.services.lambda_.provider_utils import get_function_version_from_arn
 from localstack.utils.aws.arns import parse_arn
@@ -59,7 +61,7 @@ class EsmWorker:
     _state: LambdaStore
     _state_lock: threading.RLock
     _shutdown_event: threading.Event
-    _poller_thread: FuncThread | None
+    _poller_threads: list[FuncThread]
 
     def __init__(
         self,
@@ -79,7 +81,7 @@ class EsmWorker:
         # TODO: implement lifecycle locking
         self._state_lock = threading.RLock()
         self._shutdown_event = threading.Event()
-        self._poller_thread = None
+        self._poller_threads = []
 
         function_version = get_function_version_from_arn(self.esm_config["FunctionArn"])
         self._state = lambda_stores[function_version.id.account][function_version.id.region]
@@ -90,6 +92,15 @@ class EsmWorker:
     @property
     def uuid(self) -> str:
         return self.esm_config["UUID"]
+
+    @property
+    def concurrency(self) -> int:
+        esm_max = self.esm_config.get("ScalingConfig", {}).get("MaximumConcurrency")
+        # AWS requires MaximumConcurrency >= 2 when explicitly set;
+        # values below 2 are treated as "unset" and fall through to the global default.
+        if esm_max is not None and esm_max >= 2:
+            return esm_max
+        return max(1, LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY)
 
     def stop_for_shutdown(self):
         # Signal the worker's poller_loop thread to gracefully shutdown
@@ -111,6 +122,8 @@ class EsmWorker:
             self.update_esm_state_in_store(EsmState.DISABLED)
 
     def start(self):
+        if self._poller_threads:
+            raise RuntimeError(f"start() called on already-started EsmWorker {self.uuid}")
         with self._state_lock:
             self.enabled = True
             # CREATING state takes precedence over ENABLING
@@ -119,11 +132,20 @@ class EsmWorker:
                 self.state_transition_reason = self.user_state_reason
         # Reset the shutdown event such that we don't stop immediately after a restart
         self._shutdown_event.clear()
-        self._poller_thread = FuncThread(
-            self.poller_loop,
-            name=f"event-source-mapping-poller-{self.uuid}",
-        )
-        self._poller_thread.start()
+        num_threads = self.concurrency
+        if num_threads > 1:
+            if not isinstance(self.poller, SqsPoller) or self.poller.is_fifo_queue:
+                num_threads = 1
+        self._poller_threads = []
+        for i in range(num_threads):
+            target = self.poller_loop if i == 0 else self._poll_loop
+            thread = FuncThread(
+                target,
+                name=f"event-source-mapping-poller-{self.uuid}-{i}",
+            )
+            self._poller_threads.append(thread)
+        for thread in self._poller_threads:
+            thread.start()
 
     def stop(self):
         with self._state_lock:
@@ -140,12 +162,10 @@ class EsmWorker:
             self.state_transition_reason = self.user_state_reason
         self._shutdown_event.set()
 
-    def poller_loop(self, *args, **kwargs):
-        with self._state_lock:
-            self.current_state = EsmState.ENABLED
-            self.update_esm_state_in_store(EsmState.ENABLED)
-            self.state_transition_reason = self.user_state_reason
-
+    def _poll_loop(self, *args, **kwargs):
+        """Core poll-invoke-backoff loop. Run by every poller thread independently.
+        Thread-safe: each thread gets its own backoff state, and SQS visibility timeout
+        prevents double-processing across concurrent threads."""
         error_boff = ExponentialBackoff(
             initial_interval=2, max_interval=LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_ERROR_SEC
         )
@@ -192,6 +212,26 @@ class EsmWorker:
             finally:
                 self._shutdown_event.wait(poll_interval_duration)
 
+    def poller_loop(self, *args, **kwargs):
+        with self._state_lock:
+            self.current_state = EsmState.ENABLED
+            self.update_esm_state_in_store(EsmState.ENABLED)
+            self.state_transition_reason = self.user_state_reason
+
+        self._poll_loop()
+
+        # Join timeout must exceed the source client's read_timeout (which accounts for
+        # long-poll duration). The gateway terminates open connections on shutdown, so
+        # threads blocked in receive_message will be unblocked; 30s is a safe upper bound.
+        for thread in self._poller_threads[1:]:
+            thread.join(timeout=30)
+            if thread.is_alive():
+                LOG.warning(
+                    "Poller thread %s did not terminate within timeout for ESM %s",
+                    thread.name,
+                    self.uuid,
+                )
+
         # Optionally closes internal components of Poller. This is a no-op for unimplemented pollers.
         self.poller.close()
 
@@ -222,6 +262,8 @@ class EsmWorker:
                 e,
                 exc_info=LOG.isEnabledFor(logging.DEBUG),
             )
+        finally:
+            self._poller_threads = []
 
     def delete_esm_in_store(self):
         self._state.event_source_mappings.pop(self.esm_config["UUID"], None)
