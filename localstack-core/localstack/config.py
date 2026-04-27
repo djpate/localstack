@@ -1118,6 +1118,14 @@ LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_EMPTY_POLL_SEC = float(
     os.environ.get("LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_EMPTY_POLL_SEC") or 10
 )
 
+# INTERNAL: 1 (default)
+# Number of concurrent polling threads per SQS event source mapping. Each thread independently
+# polls and invokes Lambda. If the ESM's ScalingConfig.MaximumConcurrency is set, it takes
+# precedence over this global default.
+LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY = int(
+    os.environ.get("LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY") or 1
+)
+
 # Specifies the path to the mock configuration file for Step Functions, commonly named MockConfigFile.json.
 SFN_MOCK_CONFIG = os.environ.get("SFN_MOCK_CONFIG", "").strip()
 
