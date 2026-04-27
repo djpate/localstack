@@ -13,7 +13,7 @@ Spawn N independent poller threads per SQS event source mapping instead of 1. Ea
 
 ## Concurrency Precedence
 
-1. If the ESM has `ScalingConfig.MaximumConcurrency` set (>= 2), use that value
+1. If the ESM has `ScalingConfig.MaximumConcurrency` set (>= 2), use that value. The threshold is >= 2 because AWS enforces a minimum of 2 for this field; values < 2 indicate the field was not meaningfully set.
 2. Otherwise fall back to the global config `LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY` (default: 1)
 3. FIFO queues always get 1 thread regardless of configuration
 
@@ -49,12 +49,13 @@ def concurrency(self) -> int:
 
 **B. Extract `_poll_loop` from `poller_loop`**
 
-The existing while-loop body moves to a new `_poll_loop` method. `poller_loop` becomes:
+The existing while-loop body moves to a new `_poll_loop` method. Each thread creates its own `ExponentialBackoff` instances as local variables within `_poll_loop`, ensuring independent backoff state per thread. `poller_loop` becomes:
 
 ```
 poller_loop (thread 0 only):
     set state -> ENABLED
     call _poll_loop()        # blocks until shutdown
+    join threads 1..N-1      # wait for auxiliary threads to exit
     poller.close()
     handle DELETING/DISABLING state transitions
 
@@ -70,11 +71,13 @@ _poll_loop (all threads):
 - `_poller_thread` becomes `_poller_threads: list[FuncThread]`
 - Thread 0 runs `poller_loop` (lifecycle + polling)
 - Threads 1..N-1 run `_poll_loop` (polling only)
+- Threads are named `f"event-source-mapping-poller-{self.uuid}-{i}"` for observability
 - FIFO guard: if `isinstance(self.poller, SqsPoller) and self.poller.is_fifo_queue`, cap at 1
+- Precondition: `start()` must only be called once per worker instance (the existing update path in the provider creates a fresh `EsmWorker`). A defensive check raises `RuntimeError` if `_poller_threads` is non-empty.
 
-**D. Shutdown unchanged**
+**D. Shutdown**
 
-`stop()`, `delete()`, and `stop_for_shutdown()` set `_shutdown_event`, which all threads watch. No changes needed.
+`stop()`, `delete()`, and `stop_for_shutdown()` set `_shutdown_event`, which all threads watch. Thread 0's `poller_loop` joins threads 1..N-1 (with a timeout) after the shutdown event is set, before calling `poller.close()` and performing state transitions. This ensures auxiliary threads are not mid-`poll_events()` when cleanup runs.
 
 ### 3. FIFO Guard
 
@@ -86,7 +89,7 @@ if num_threads > 1 and isinstance(self.poller, SqsPoller) and self.poller.is_fif
     num_threads = 1
 ```
 
-Requires importing `SqsPoller` in `esm_worker.py`. No circular import risk — `SqsPoller` does not import from `esm_worker`. The `is_fifo_queue` property is a `@cached_property` that makes one `get_queue_attributes` API call on first access.
+Requires importing `SqsPoller` in `esm_worker.py`. No circular import risk — `SqsPoller` does not import from `esm_worker`. The `is_fifo_queue` property is a `@cached_property` that makes one `get_queue_attributes` API call on first access. If that call fails (e.g., queue not yet created, permissions), the exception propagates from `start()` — this matches existing behavior since `is_fifo_queue` is already accessed during normal polling and failures are handled by the caller.
 
 ## Testing
 
@@ -107,7 +110,7 @@ No integration test — the existing SQS ESM suite validates that default concur
 - No changes to `poller_loop` lifecycle logic — state transitions, cleanup stay on thread 0
 - No changes to Kinesis/DynamoDB pollers — shard-based parallelism is a different problem
 - No auto-scaling — no queue depth monitoring, no dynamic thread count. Static at ESM start
-- No changes to `EsmConfigFactory` — `ScalingConfig` already flows through via `merge_recursive`
+- No changes to `EsmConfigFactory` — `ScalingConfig` passes through implicitly since `merge_recursive` copies all request fields into the ESM config
 
 ## Files Modified
 
