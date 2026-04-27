@@ -128,6 +128,7 @@ class EsmWorker:
             )
         with self._state_lock:
             self.enabled = True
+            # CREATING state takes precedence over ENABLING
             if self.current_state != EsmState.CREATING:
                 self.current_state = EsmState.ENABLING
                 self.state_transition_reason = self.user_state_reason
@@ -219,6 +220,9 @@ class EsmWorker:
             self.state_transition_reason = self.user_state_reason
 
         self._poll_loop()
+
+        for thread in self._poller_threads[1:]:
+            thread.join(timeout=10)
 
         # Optionally closes internal components of Poller. This is a no-op for unimplemented pollers.
         self.poller.close()
