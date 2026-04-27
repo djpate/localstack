@@ -6,6 +6,7 @@ from localstack.aws.api.lambda_ import (
     EventSourceMappingConfiguration,
 )
 from localstack.config import (
+    LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY,
     LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_EMPTY_POLL_SEC,
     LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_ERROR_SEC,
     LAMBDA_EVENT_SOURCE_MAPPING_POLL_INTERVAL_SEC,
@@ -90,6 +91,13 @@ class EsmWorker:
     @property
     def uuid(self) -> str:
         return self.esm_config["UUID"]
+
+    @property
+    def concurrency(self) -> int:
+        esm_max = self.esm_config.get("ScalingConfig", {}).get("MaximumConcurrency")
+        if esm_max is not None and esm_max >= 2:
+            return esm_max
+        return max(1, LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY)
 
     def stop_for_shutdown(self):
         # Signal the worker's poller_loop thread to gracefully shutdown
