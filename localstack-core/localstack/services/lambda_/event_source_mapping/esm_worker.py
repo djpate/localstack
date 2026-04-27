@@ -95,6 +95,8 @@ class EsmWorker:
     @property
     def concurrency(self) -> int:
         esm_max = self.esm_config.get("ScalingConfig", {}).get("MaximumConcurrency")
+        # AWS requires MaximumConcurrency >= 2 when explicitly set;
+        # values below 2 are treated as "unset" and fall through to the global default.
         if esm_max is not None and esm_max >= 2:
             return esm_max
         return max(1, LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY)
@@ -148,12 +150,10 @@ class EsmWorker:
             self.state_transition_reason = self.user_state_reason
         self._shutdown_event.set()
 
-    def poller_loop(self, *args, **kwargs):
-        with self._state_lock:
-            self.current_state = EsmState.ENABLED
-            self.update_esm_state_in_store(EsmState.ENABLED)
-            self.state_transition_reason = self.user_state_reason
-
+    def _poll_loop(self, *args, **kwargs):
+        """Core poll-invoke-backoff loop. Run by every poller thread independently.
+        Thread-safe: each thread gets its own backoff state, and SQS visibility timeout
+        prevents double-processing across concurrent threads."""
         error_boff = ExponentialBackoff(
             initial_interval=2, max_interval=LAMBDA_EVENT_SOURCE_MAPPING_MAX_BACKOFF_ON_ERROR_SEC
         )
@@ -199,6 +199,14 @@ class EsmWorker:
                 poll_interval_duration = error_boff.next_backoff()
             finally:
                 self._shutdown_event.wait(poll_interval_duration)
+
+    def poller_loop(self, *args, **kwargs):
+        with self._state_lock:
+            self.current_state = EsmState.ENABLED
+            self.update_esm_state_in_store(EsmState.ENABLED)
+            self.state_transition_reason = self.user_state_reason
+
+        self._poll_loop()
 
         # Optionally closes internal components of Poller. This is a no-op for unimplemented pollers.
         self.poller.close()
