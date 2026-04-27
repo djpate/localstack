@@ -223,6 +223,12 @@ class EsmWorker:
 
         for thread in self._poller_threads[1:]:
             thread.join(timeout=10)
+            if thread.is_alive():
+                LOG.warning(
+                    "Poller thread %s did not terminate within timeout for ESM %s",
+                    thread.name,
+                    self.uuid,
+                )
 
         # Optionally closes internal components of Poller. This is a no-op for unimplemented pollers.
         self.poller.close()
@@ -254,6 +260,8 @@ class EsmWorker:
                 e,
                 exc_info=LOG.isEnabledFor(logging.DEBUG),
             )
+        finally:
+            self._poller_threads = []
 
     def delete_esm_in_store(self):
         self._state.event_source_mappings.pop(self.esm_config["UUID"], None)
