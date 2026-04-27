@@ -16,6 +16,7 @@ from localstack.services.lambda_.event_source_mapping.pollers.poller import (
     EmptyPollResultsException,
     Poller,
 )
+from localstack.services.lambda_.event_source_mapping.pollers.sqs_poller import SqsPoller
 from localstack.services.lambda_.invocation.models import LambdaStore, lambda_stores
 from localstack.services.lambda_.provider_utils import get_function_version_from_arn
 from localstack.utils.aws.arns import parse_arn
@@ -60,7 +61,7 @@ class EsmWorker:
     _state: LambdaStore
     _state_lock: threading.RLock
     _shutdown_event: threading.Event
-    _poller_thread: FuncThread | None
+    _poller_threads: list[FuncThread]
 
     def __init__(
         self,
@@ -80,7 +81,7 @@ class EsmWorker:
         # TODO: implement lifecycle locking
         self._state_lock = threading.RLock()
         self._shutdown_event = threading.Event()
-        self._poller_thread = None
+        self._poller_threads = []
 
         function_version = get_function_version_from_arn(self.esm_config["FunctionArn"])
         self._state = lambda_stores[function_version.id.account][function_version.id.region]
@@ -121,19 +122,30 @@ class EsmWorker:
             self.update_esm_state_in_store(EsmState.DISABLED)
 
     def start(self):
+        if self._poller_threads:
+            raise RuntimeError(
+                f"start() called on already-started EsmWorker {self.uuid}"
+            )
         with self._state_lock:
             self.enabled = True
-            # CREATING state takes precedence over ENABLING
             if self.current_state != EsmState.CREATING:
                 self.current_state = EsmState.ENABLING
                 self.state_transition_reason = self.user_state_reason
         # Reset the shutdown event such that we don't stop immediately after a restart
         self._shutdown_event.clear()
-        self._poller_thread = FuncThread(
-            self.poller_loop,
-            name=f"event-source-mapping-poller-{self.uuid}",
-        )
-        self._poller_thread.start()
+        num_threads = self.concurrency
+        if num_threads > 1 and isinstance(self.poller, SqsPoller) and self.poller.is_fifo_queue:
+            num_threads = 1
+        self._poller_threads = []
+        for i in range(num_threads):
+            target = self.poller_loop if i == 0 else self._poll_loop
+            thread = FuncThread(
+                target,
+                name=f"event-source-mapping-poller-{self.uuid}-{i}",
+            )
+            self._poller_threads.append(thread)
+        for thread in self._poller_threads:
+            thread.start()
 
     def stop(self):
         with self._state_lock:
