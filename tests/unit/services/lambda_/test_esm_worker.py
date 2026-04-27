@@ -199,6 +199,25 @@ class TestEsmWorkerThreadSpawning:
 
     @patch(
         "localstack.services.lambda_.event_source_mapping.esm_worker.LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY",
+        5,
+    )
+    def test_non_sqs_poller_caps_at_one_thread(self, mock_esm_dependencies):
+        from localstack.services.lambda_.event_source_mapping.esm_worker import EsmWorker
+
+        poller = MagicMock()
+        worker = EsmWorker(esm_config=_make_esm_config(), poller=poller)
+        worker._shutdown_event = MagicMock()
+        with patch.object(worker, "poller_loop"), patch.object(worker, "_poll_loop"):
+            with patch(
+                "localstack.services.lambda_.event_source_mapping.esm_worker.FuncThread"
+            ) as MockThread:
+                mock_thread = MagicMock()
+                MockThread.return_value = mock_thread
+                worker.start()
+                assert MockThread.call_count == 1
+
+    @patch(
+        "localstack.services.lambda_.event_source_mapping.esm_worker.LAMBDA_EVENT_SOURCE_MAPPING_CONCURRENCY",
         3,
     )
     def test_start_raises_if_already_started(self, mock_esm_dependencies):

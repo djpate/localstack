@@ -135,8 +135,9 @@ class EsmWorker:
         # Reset the shutdown event such that we don't stop immediately after a restart
         self._shutdown_event.clear()
         num_threads = self.concurrency
-        if num_threads > 1 and isinstance(self.poller, SqsPoller) and self.poller.is_fifo_queue:
-            num_threads = 1
+        if num_threads > 1:
+            if not isinstance(self.poller, SqsPoller) or self.poller.is_fifo_queue:
+                num_threads = 1
         self._poller_threads = []
         for i in range(num_threads):
             target = self.poller_loop if i == 0 else self._poll_loop
@@ -221,8 +222,11 @@ class EsmWorker:
 
         self._poll_loop()
 
+        # Join timeout must exceed the source client's read_timeout (which accounts for
+        # long-poll duration). The gateway terminates open connections on shutdown, so
+        # threads blocked in receive_message will be unblocked; 30s is a safe upper bound.
         for thread in self._poller_threads[1:]:
-            thread.join(timeout=10)
+            thread.join(timeout=30)
             if thread.is_alive():
                 LOG.warning(
                     "Poller thread %s did not terminate within timeout for ESM %s",
