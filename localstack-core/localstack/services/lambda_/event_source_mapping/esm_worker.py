@@ -123,9 +123,7 @@ class EsmWorker:
 
     def start(self):
         if self._poller_threads:
-            raise RuntimeError(
-                f"start() called on already-started EsmWorker {self.uuid}"
-            )
+            raise RuntimeError(f"start() called on already-started EsmWorker {self.uuid}")
         with self._state_lock:
             self.enabled = True
             # CREATING state takes precedence over ENABLING

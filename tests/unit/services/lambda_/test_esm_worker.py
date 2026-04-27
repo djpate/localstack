@@ -6,11 +6,14 @@ import pytest
 @pytest.fixture
 def mock_esm_dependencies():
     """Mock the lambda_stores and get_function_version_from_arn used by EsmWorker constructor."""
-    with patch(
-        "localstack.services.lambda_.event_source_mapping.esm_worker.get_function_version_from_arn"
-    ) as mock_get_fn, patch(
-        "localstack.services.lambda_.event_source_mapping.esm_worker.lambda_stores"
-    ) as mock_stores:
+    with (
+        patch(
+            "localstack.services.lambda_.event_source_mapping.esm_worker.get_function_version_from_arn"
+        ) as mock_get_fn,
+        patch(
+            "localstack.services.lambda_.event_source_mapping.esm_worker.lambda_stores"
+        ) as mock_stores,
+    ):
         mock_version = MagicMock()
         mock_version.id.account = "123456789012"
         mock_version.id.region = "us-east-1"
